@@ -509,7 +509,7 @@ void add_promisor_remote_reply(struct strvec *capabilities)
 	if (!server_feature_v2("promisor-remote", &promisor_remote_info))
 		return;
 
-	promisor_remote_reply(promisor_remote_info, &reply);
+	promisor_remote_reply(the_repository, promisor_remote_info, &reply);
 	if (reply) {
 		strvec_pushf(capabilities, "promisor-remote=%s", reply);
 		free(reply);
