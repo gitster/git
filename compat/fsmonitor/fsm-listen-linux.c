@@ -30,14 +30,14 @@ struct watch_entry {
 	struct hashmap_entry ent;
 	int wd;
 	uint32_t cookie;
-	const char *dir;
+	char *dir;
 };
 
 struct rename_entry {
 	struct hashmap_entry ent;
 	time_t whence;
 	uint32_t cookie;
-	const char *dir;
+	char *dir;
 };
 
 struct fsm_listen_data {
@@ -63,13 +63,13 @@ static int watch_entry_cmp(const void *cmp_data UNUSED,
 static int revwatches_entry_cmp(const void *cmp_data UNUSED,
 				const struct hashmap_entry *eptr,
 				const struct hashmap_entry *entry_or_key,
-				const void *keydata UNUSED)
+				const void *keydata)
 {
 	const struct watch_entry *e1, *e2;
 
 	e1 = container_of(eptr, const struct watch_entry, ent);
 	e2 = container_of(entry_or_key, const struct watch_entry, ent);
-	return strcmp(e1->dir, e2->dir);
+	return strcmp(e1->dir, keydata ? keydata : e2->dir);
 }
 
 static int rename_entry_cmp(const void *cmp_data UNUSED,
@@ -90,11 +90,11 @@ static int rename_entry_cmp(const void *cmp_data UNUSED,
  */
 static int add_watch(const char *path, struct fsm_listen_data *data)
 {
-	const char *interned = strintern(path);
+	char *dir;
 	struct watch_entry *w1, *w2;
 
 	/* add the inotify watch, don't allow watches to be modified */
-	int wd = inotify_add_watch(data->fd_inotify, interned,
+	int wd = inotify_add_watch(data->fd_inotify, path,
 				   (IN_ALL_EVENTS | IN_ONLYDIR | IN_MASK_CREATE)
 				    ^ IN_ACCESS ^ IN_CLOSE ^ IN_OPEN);
 	if (wd < 0) {
@@ -105,20 +105,22 @@ static int add_watch(const char *path, struct fsm_listen_data *data)
 		if (errno == ENOSPC)
 			return error(_("inotify watch limit reached; "
 				       "increase fs.inotify.max_user_watches"));
-		return error_errno(_("inotify_add_watch('%s') failed"), interned);
+		return error_errno(_("inotify_add_watch('%s') failed"), path);
 	}
+
+	dir = xstrdup(path);
 
 	/* add watch descriptor -> directory mapping */
 	CALLOC_ARRAY(w1, 1);
 	w1->wd = wd;
-	w1->dir = interned;
+	w1->dir = dir;
 	hashmap_entry_init(&w1->ent, memhash(&w1->wd, sizeof(int)));
 	hashmap_add(&data->watches, &w1->ent);
 
 	/* add directory -> watch descriptor mapping */
 	CALLOC_ARRAY(w2, 1);
 	w2->wd = wd;
-	w2->dir = interned;
+	w2->dir = dir;
 	hashmap_entry_init(&w2->ent, strhash(w2->dir));
 	hashmap_add(&data->revwatches, &w2->ent);
 
@@ -146,13 +148,14 @@ static void remove_watch(struct watch_entry *w, struct fsm_listen_data *data)
 	if (w1->cookie)
 		BUG("removing watch for '%s' which has a pending rename", w1->dir);
 
-	k2.dir = w->dir;
-	hashmap_entry_init(&k2.ent, strhash(k2.dir));
-	w2 = hashmap_remove_entry(&data->revwatches, &k2, ent, NULL);
+	k2.dir = NULL;
+	hashmap_entry_init(&k2.ent, strhash(w->dir));
+	w2 = hashmap_remove_entry(&data->revwatches, &k2, ent, w->dir);
 	if (!w2)
 		BUG("double remove of reverse watch for '%s'", w->dir);
 
-	/* w1->dir and w2->dir are interned strings, we don't own them */
+	/* w1->dir and w2->dir share one heap allocation owned by the pair */
+	free(w1->dir);
 	free(w1);
 	free(w2);
 }
@@ -197,9 +200,9 @@ static void add_dir_rename(uint32_t cookie, const char *path,
 	struct rename_entry *re;
 
 	/* lookup the watch descriptor for the given path */
-	k.dir = path;
+	k.dir = NULL;
 	hashmap_entry_init(&k.ent, strhash(path));
-	w = hashmap_get_entry(&data->revwatches, &k, ent, NULL);
+	w = hashmap_get_entry(&data->revwatches, &k, ent, path);
 	if (!w) {
 		/*
 		 * This can happen in rare cases where the directory was
@@ -214,7 +217,7 @@ static void add_dir_rename(uint32_t cookie, const char *path,
 
 	/* add the pending rename to match against later */
 	CALLOC_ARRAY(re, 1);
-	re->dir = w->dir;
+	re->dir = xstrdup(w->dir);
 	re->cookie = w->cookie;
 	re->whence = time(NULL);
 	hashmap_entry_init(&re->ent, memhash(&re->cookie, sizeof(uint32_t)));
@@ -238,9 +241,9 @@ static void rename_dir(uint32_t cookie, const char *path,
 	hashmap_entry_init(&rek.ent, memhash(&rek.cookie, sizeof(uint32_t)));
 	re = hashmap_get_entry(&data->renames, &rek, ent, NULL);
 	if (re) {
-		k.dir = re->dir;
-		hashmap_entry_init(&k.ent, strhash(k.dir));
-		w = hashmap_get_entry(&data->revwatches, &k, ent, NULL);
+		k.dir = NULL;
+		hashmap_entry_init(&k.ent, strhash(re->dir));
+		w = hashmap_get_entry(&data->revwatches, &k, ent, re->dir);
 		if (w) {
 			w->cookie = 0; /* rename handled */
 			remove_watch(w, data);
@@ -254,6 +257,7 @@ static void rename_dir(uint32_t cookie, const char *path,
 					 "no matching watch for rename to '%s'", path);
 		}
 		hashmap_remove_entry(&data->renames, &rek, ent, NULL);
+		free(re->dir);
 		free(re);
 	} else {
 		/* Directory was moved from outside the watch tree */
@@ -447,6 +451,7 @@ void fsm_listen__dtor(struct fsmonitor_daemon_state *state)
 	struct fsm_listen_data *data;
 	struct hashmap_iter iter;
 	struct watch_entry *w;
+	struct rename_entry *re;
 	struct watch_entry **to_remove;
 	size_t nr_to_remove = 0, alloc_to_remove = 0;
 	size_t i;
@@ -478,6 +483,8 @@ void fsm_listen__dtor(struct fsmonitor_daemon_state *state)
 
 	hashmap_clear(&data->revwatches); /* remove_watch freed the entries */
 
+	hashmap_for_each_entry(&data->renames, &iter, re, ent)
+		free(re->dir);
 	hashmap_clear_and_free(&data->renames, struct rename_entry, ent);
 
 	FREE_AND_NULL(state->listen_data);
