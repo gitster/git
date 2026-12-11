@@ -376,8 +376,8 @@ struct fsmonitor_token_data {
 struct fsmonitor_batch {
 	struct fsmonitor_batch *next;
 	uint64_t batch_seq_nr;
-	const char **interned_paths;
-	size_t nr, alloc;
+	struct strbuf paths;
+	size_t nr;
 	time_t pinned_time;
 };
 
@@ -457,6 +457,7 @@ struct fsmonitor_batch *fsmonitor_batch__new(void)
 	struct fsmonitor_batch *batch;
 
 	CALLOC_ARRAY(batch, 1);
+	strbuf_init(&batch->paths, 0);
 
 	return batch;
 }
@@ -466,12 +467,7 @@ void fsmonitor_batch__free_list(struct fsmonitor_batch *batch)
 	while (batch) {
 		struct fsmonitor_batch *next = batch->next;
 
-		/*
-		 * The actual strings within the array of this batch
-		 * are interned, so we don't own them.  We only own
-		 * the array.
-		 */
-		free(batch->interned_paths);
+		strbuf_release(&batch->paths);
 		free(batch);
 
 		batch = next;
@@ -481,26 +477,17 @@ void fsmonitor_batch__free_list(struct fsmonitor_batch *batch)
 void fsmonitor_batch__add_path(struct fsmonitor_batch *batch,
 			       const char *path)
 {
-	const char *interned_path = strintern(path);
+	trace_printf_key(&trace_fsmonitor, "event: %s", path);
 
-	trace_printf_key(&trace_fsmonitor, "event: %s", interned_path);
-
-	ALLOC_GROW(batch->interned_paths, batch->nr + 1, batch->alloc);
-	batch->interned_paths[batch->nr++] = interned_path;
+	strbuf_add(&batch->paths, path, strlen(path) + 1);
+	batch->nr++;
 }
 
 static void fsmonitor_batch__combine(struct fsmonitor_batch *batch_dest,
 				     const struct fsmonitor_batch *batch_src)
 {
-	size_t k;
-
-	ALLOC_GROW(batch_dest->interned_paths,
-		   batch_dest->nr + batch_src->nr + 1,
-		   batch_dest->alloc);
-
-	for (k = 0; k < batch_src->nr; k++)
-		batch_dest->interned_paths[batch_dest->nr++] =
-			batch_src->interned_paths[k];
+	strbuf_addbuf(&batch_dest->paths, &batch_src->paths);
+	batch_dest->nr += batch_src->nr;
 }
 
 /*
@@ -879,22 +866,20 @@ static int do_handle_client(struct fsmonitor_daemon_state *state,
 	 * so walk the batch list backwards from the current head back
 	 * to the batch (sequence number) they named.
 	 *
-	 * We use a strset to de-dup the list of pathnames.
-	 *
-	 * NEEDSWORK: each batch contains a list of interned strings,
-	 * so we only need to do pointer comparisons here to build the
-	 * hash table.  Currently, we're still comparing the string
-	 * values.
+	 * We use a strset to de-dup the list of pathnames.  Entries
+	 * borrow pointers into the pinned batches' path buffers, so
+	 * clear the set before releasing our reference on token_data.
 	 */
 	strset_init_with_options(&shown, NULL, 0);
 	for (batch = batch_head;
 	     batch && batch->batch_seq_nr > requested_oldest_seq_nr;
 	     batch = batch->next) {
-		size_t k;
+		const char *s = batch->paths.buf;
+		const char *end = s + batch->paths.len;
 
-		for (k = 0; k < batch->nr; k++) {
-			const char *s = batch->interned_paths[k];
-			size_t s_len;
+		while (s < end) {
+			/* Each path is stored with a trailing NUL */
+			size_t s_len = strlen(s) + 1;
 
 			if (!strset_add(&shown, s))
 				duplicates++;
@@ -902,9 +887,6 @@ static int do_handle_client(struct fsmonitor_daemon_state *state,
 				trace_printf_key(&trace_fsmonitor,
 						 "send[%"PRIuMAX"]: %s",
 						 count, s);
-
-				/* Each path gets written with a trailing NUL */
-				s_len = strlen(s) + 1;
 
 				if (payload.len + s_len >=
 				    LARGE_PACKET_DATA_MAX) {
@@ -917,6 +899,8 @@ static int do_handle_client(struct fsmonitor_daemon_state *state,
 				strbuf_add(&payload, s, s_len);
 				count++;
 			}
+
+			s += s_len;
 		}
 	}
 
@@ -924,6 +908,8 @@ static int do_handle_client(struct fsmonitor_daemon_state *state,
 		reply(reply_data, payload.buf, payload.len);
 		total_response_len += payload.len;
 	}
+
+	strset_clear(&shown);
 
 	pthread_mutex_lock(&state->main_lock);
 

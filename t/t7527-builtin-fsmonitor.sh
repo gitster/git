@@ -645,6 +645,39 @@ test_expect_success 'flush cached data' '
 	test_grep "file_3" actual_q3
 '
 
+test_expect_success 'multi-batch overflow, deduplication, and flush' '
+	test_when_finished "stop_daemon_delete_repo test_bulk" &&
+
+	git init test_bulk &&
+
+	start_daemon -C test_bulk --tk true &&
+
+	mkdir test_bulk/bulk &&
+	for i in $(test_seq 1 1100)
+	do
+		>"test_bulk/bulk/f_$i" || return 1
+	done &&
+	echo a >>test_bulk/bulk/f_1 &&
+	echo b >>test_bulk/bulk/f_1 &&
+
+	test-tool -C test_bulk fsmonitor-client query --token "builtin:test_00000001:0" >actual &&
+	tr "\000" "\012" <actual >lines &&
+	test_grep "^bulk/f_1$" lines &&
+	test_grep "^bulk/f_1100$" lines &&
+	grep "^bulk/f_1$" lines >f1_matches &&
+	test_line_count = 1 f1_matches &&
+
+	test-tool -C test_bulk fsmonitor-client flush >flush_out &&
+	nul_to_q <flush_out >flush_q &&
+	test_grep "^builtin:test_00000002:0Q/Q$" flush_q &&
+
+	>test_bulk/after_flush &&
+	test-tool -C test_bulk fsmonitor-client query --token "builtin:test_00000002:0" >actual_after &&
+	tr "\000" "\012" <actual_after >lines_after &&
+	test_grep "^after_flush$" lines_after &&
+	test_grep ! "^bulk/f_1$" lines_after
+'
+
 # The next few test cases create repos where the .git directory is NOT
 # inside the one of the working directory.  That is, where .git is a file
 # that points to a directory elsewhere.  This happens for submodules and
