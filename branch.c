@@ -1588,7 +1588,8 @@ static bool opted_out_of_delete_merged(struct strbuf *key,
 	return true;
 }
 
-static bool worktree_blocks_removal(struct worktree *wt, struct strbuf *reason)
+static bool worktree_blocks_removal(struct worktree *wt, unsigned int flags,
+				    struct strbuf *reason)
 {
 	if (worktree_lock_reason(wt)) {
 		strbuf_addf(reason, _("worktree '%s' is locked"), wt->path);
@@ -1596,7 +1597,7 @@ static bool worktree_blocks_removal(struct worktree *wt, struct strbuf *reason)
 	}
 	if (validate_worktree(wt, reason, WT_VALIDATE_WORKTREE_MISSING_OK))
 		return true;
-	if (!file_exists(wt->path))
+	if ((flags & DELETE_BRANCH_FORCE_WORKTREES) || !file_exists(wt->path))
 		return false;
 	if (worktree_has_submodules(wt)) {
 		strbuf_addf(reason, _("worktree '%s' contains submodules"),
@@ -1624,7 +1625,7 @@ static bool kept_by_worktree(struct worktree **worktrees,
 	if (path && worktrees)
 		wt = removable_worktree(worktrees, refname);
 	if (wt) {
-		kept = worktree_blocks_removal(wt, &reason);
+		kept = worktree_blocks_removal(wt, flags, &reason);
 	} else if (path) {
 		strbuf_addf(&reason, _("checked out in '%s'"), path);
 		kept = true;
