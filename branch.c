@@ -1591,7 +1591,8 @@ static bool opted_out_of_delete_merged(struct strbuf *key,
 static bool worktree_blocks_removal(struct worktree *wt, unsigned int flags,
 				    struct strbuf *reason)
 {
-	if (worktree_lock_reason(wt)) {
+	if (!(flags & DELETE_BRANCH_FORCE_LOCKED_WORKTREES) &&
+	    worktree_lock_reason(wt)) {
 		strbuf_addf(reason, _("worktree '%s' is locked"), wt->path);
 		return true;
 	}
